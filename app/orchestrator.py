@@ -264,6 +264,17 @@ def save_config(payload: dict[str, Any]) -> dict[str, Any]:
 # --------------------------------------------------------------------------
 # Llamada interna a modelos desplegados en Obrador
 
+def _context_budgets(max_tokens: int) -> tuple[int, int]:
+    """Calcula límites de caracteres para NOTES.md y results/ según CTX_SIZE."""
+    ctx = max(1024, config.ctx_size())
+    reply_reserve = min(max(128, int(max_tokens)), ctx // 2)
+    available_tokens = max(450, ctx - reply_reserve - 450)
+    total_chars = int(available_tokens * 2.8)
+    notes_chars = max(700, min(10_000, int(total_chars * 0.55)))
+    results_chars = max(600, min(6_500, int(total_chars * 0.45)))
+    return notes_chars, results_chars
+
+
 async def call_model(
     slug: str,
     messages: list[dict[str, str]],
@@ -277,11 +288,12 @@ async def call_model(
         raise RuntimeError(f"El modelo '{slug}' no está instalado y listo.")
     running = await runner.ensure(slug)
     total = config.generation_timeout()
+    safe_max_tokens = min(max(128, int(max_tokens)), max(128, config.ctx_size() // 2))
     payload: dict[str, Any] = {
         "model": slug,
         "messages": messages,
         "temperature": temperature,
-        "max_tokens": max_tokens,
+        "max_tokens": safe_max_tokens,
         "stream": False,
         "chat_template_kwargs": {"enable_thinking": False},
     }
@@ -416,12 +428,12 @@ def parse_orchestrator_output(
         note = _extract_tag(raw, "note")
         pace = _extract_tag(raw, "pace").lower() or "continue"
         for m in re.finditer(
-            r"<dispatch\s+[^>]*worker\s*=\s*[\"']?([^\"'>\s]+)[\"']?[^>]*>(.*?)</dispatch>",
+            r"""<dispatch\s+[^>]*worker\s*=\s*(?:"([^"]+)"|'([^']+)'|([^\s>]+))[^>]*>(.*?)</dispatch>""",
             raw,
             re.IGNORECASE | re.DOTALL,
         ):
-            key = m.group(1).strip().lower()
-            task = m.group(2).strip()
+            key = (m.group(1) or m.group(2) or m.group(3) or "").strip().lower()
+            task = m.group(4).strip()
             matched = by_lookup.get(key)
             if matched and task:
                 assignments.append({"worker": matched, "task": task})
@@ -916,6 +928,7 @@ class OrchestratorManager:
                 exec_timeout = int(cfg.get("execution_timeout", 15))
                 temp = float(cfg.get("temperature", 0.4))
                 max_tokens = int(cfg.get("max_tokens", 768))
+                notes_budget, results_budget = _context_budgets(max_tokens)
 
                 # ------------------------------------------------ FASE 1: ORQUESTADOR
                 self._update_run(run_id, status="running", phase="orchestrating", current_round=round_num)
@@ -925,8 +938,8 @@ class OrchestratorManager:
                     round_num=round_num,
                     max_rounds=max_rounds,
                     workers=workers,
-                    notes=ws.read_notes(),
-                    results_digest=ws.results_context(),
+                    notes=ws.read_notes(max_chars=notes_budget),
+                    results_digest=ws.results_context(max_total_chars=results_budget),
                     last_verdict=last_verdict,
                     execution_enabled=exec_enabled,
                 )
@@ -989,8 +1002,8 @@ class OrchestratorManager:
                         round_num=round_num,
                         max_rounds=max_rounds,
                         assignment=assignment,
-                        notes=ws.read_notes(),
-                        results_digest=ws.results_context(),
+                        notes=ws.read_notes(max_chars=notes_budget),
+                        results_digest=ws.results_context(max_total_chars=results_budget),
                         execution_enabled=exec_enabled,
                     )
                     w_raw = await call_model(worker["model"], w_msgs, temperature=temp, max_tokens=max_tokens)
@@ -1101,8 +1114,8 @@ class OrchestratorManager:
                     criteria=criteria,
                     round_num=round_num,
                     max_rounds=max_rounds,
-                    notes=ws.read_notes(),
-                    results_digest=ws.results_context(),
+                    notes=ws.read_notes(max_chars=notes_budget),
+                    results_digest=ws.results_context(max_total_chars=results_budget),
                     round_executions=round_executions,
                 )
                 v_raw = await call_model(ver_model, v_msgs, temperature=min(temp, 0.3), max_tokens=max_tokens)
@@ -1164,8 +1177,8 @@ class OrchestratorManager:
                         criteria=criteria,
                         achieved=verdict["achieved"],
                         round_num=round_num,
-                        notes=ws.read_notes(),
-                        results_digest=ws.results_context(),
+                        notes=ws.read_notes(max_chars=notes_budget),
+                        results_digest=ws.results_context(max_total_chars=results_budget),
                     )
                     try:
                         final_md = await call_model(orch_model, synth_msgs, temperature=min(temp, 0.3), max_tokens=max_tokens)

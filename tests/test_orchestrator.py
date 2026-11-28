@@ -440,3 +440,51 @@ def test_orquestador_e2e_con_modelo_hibrido_y_ui(client):
         assert any(ev["kind"] == "verifier" and ev["metadata"].get("achieved") for ev in done["events"])
     finally:
         client.post(f"/api/models/{config.HYBRID_SLUG}/stop")
+
+
+def test_presupuesto_contexto_y_plantilla_bitnet(tmp_path, monkeypatch):
+    from app.runner import _bitnet_chat_template_path, runner
+
+    monkeypatch.setenv("CTX_SIZE", "2048")
+    n_small, r_small = orchestrator._context_budgets(768)
+    monkeypatch.setenv("CTX_SIZE", "4096")
+    n_large, r_large = orchestrator._context_budgets(768)
+    assert n_large > n_small >= 700
+    assert r_large > r_small >= 600
+
+    # GGUF simulado de BitNet b1.58 sin chat_template embebido
+    bitnet_gguf = tmp_path / "ggml-model-i2_s.gguf"
+    bitnet_gguf.write_bytes(b"GGUF\x03\x00\x00\x00general.architecture\x00bitnet-b1.58\x00")
+    tpl = _bitnet_chat_template_path(bitnet_gguf)
+    assert tpl is not None and tpl.is_file()
+    assert "<|eot_id|>" in tpl.read_text(encoding="utf-8")
+
+    # Si el GGUF ya tiene tokenizer.chat_template o no es bitnet, devuelve None
+    with_tpl = tmp_path / "with_tpl.gguf"
+    with_tpl.write_bytes(b"GGUFbitnet-b1.58 tokenizer.chat_template")
+    assert _bitnet_chat_template_path(with_tpl) is None
+
+    other = tmp_path / "qwen.gguf"
+    other.write_bytes(b"GGUFqwen2")
+    assert _bitnet_chat_template_path(other) is None
+
+    # runner._command incluye --chat-template-file cuando el binario lo soporta
+    monkeypatch.setattr(runner, "_help", lambda _b: "--ctx-size --jinja --chat-template-file --host --port")
+    cmd = runner._command("llama-server", bitnet_gguf, 18080, "ggml-model-i2-s")
+    assert "--chat-template-file" in cmd
+    assert cmd[cmd.index("--chat-template-file") + 1] == str(tpl)
+
+    # parse_orchestrator_output acepta nombres de agente con espacios entre comillas
+    parsed = orchestrator.parse_orchestrator_output(
+        '<plan>Plan breve</plan><note>Nota</note><pace>converge</pace>'
+        '<dispatch worker="Especialista Técnico">Ejecuta script</dispatch>',
+        [{"id": "worker-1", "name": "Especialista Técnico", "role": "code", "model": "m1"}],
+        "Obj",
+        1,
+    )
+    assert parsed["pace"] == "converge"
+    assert len(parsed["assignments"]) == 1
+    assert parsed["assignments"][0]["worker"]["id"] == "worker-1"
+    assert parsed["assignments"][0]["task"] == "Ejecuta script"
+
+

@@ -7,6 +7,7 @@ import logging
 import os
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import threading
@@ -190,11 +191,14 @@ class Runner:
         port = self._allocate_port()
         if is_hybrid:
             cmd = [sys.executable, "-m", "app.hybrid_server", "--port", str(port)]
+            proc_env = None
         else:
             cmd = self._command(binary, path, port, slug)
+            proc_env = _bin_env(binary)
         log.info("arrancando %s", " ".join(cmd))
         proc = subprocess.Popen(
             cmd,
+            env=proc_env,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -228,8 +232,14 @@ class Runner:
     def _allocate_port(self) -> int:
         used = {item.port for item in self._running.values()}
         for port in range(18080, 18280):
-            if port not in used:
-                return port
+            if port in used:
+                continue
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+                try:
+                    probe.bind(("127.0.0.1", port))
+                    return port
+                except OSError:
+                    continue
         raise RuntimeError("No hay puertos internos libres para otro modelo.")
 
     def _command(self, binary: str, model_path: Path, port: int, alias: str) -> list[str]:
@@ -241,6 +251,9 @@ class Runner:
             cmd.extend(["-a", alias])
         if _has(help_text, "--jinja"):
             cmd.append("--jinja")
+        tpl_path = _bitnet_chat_template_path(model_path)
+        if tpl_path and _has(help_text, "--chat-template-file"):
+            cmd.extend(["--chat-template-file", str(tpl_path)])
         if _has(help_text, "--no-webui"):
             cmd.append("--no-webui")
         if _has(help_text, "--no-mmproj"):
@@ -289,6 +302,7 @@ class Runner:
         try:
             result = subprocess.run(
                 [binary, "--help"],
+                env=_bin_env(binary),
                 capture_output=True,
                 text=True,
                 timeout=20,
@@ -342,6 +356,47 @@ def _consume_task_error(task: asyncio.Task) -> None:
     if task.cancelled():
         return
     task.exception()
+
+
+_BITNET_CHAT_TEMPLATE = (
+    "{% set loop_messages = messages %}"
+    "{% for message in loop_messages %}"
+    "{% set content = message['role'] | capitalize + ': ' + message['content'] | trim + '<|eot_id|>' %}"
+    "{{ content }}"
+    "{% endfor %}"
+    "{% if add_generation_prompt %}{{ 'Assistant: ' }}{% endif %}"
+)
+
+
+def _bitnet_chat_template_path(model_path: Path) -> Path | None:
+    """Devuelve la plantilla oficial de BitNet b1.58 si el GGUF no incluye chat_template."""
+    try:
+        if not model_path.is_file():
+            return None
+        with model_path.open("rb") as handle:
+            head = handle.read(512 * 1024)
+    except OSError:
+        return None
+    if b"bitnet-b1.58" not in head or b"tokenizer.chat_template" in head:
+        return None
+    config.ensure_dirs()
+    tpl = config.data_dir() / "bitnet-b1.58.jinja"
+    if not tpl.is_file() or tpl.read_text(encoding="utf-8", errors="ignore") != _BITNET_CHAT_TEMPLATE:
+        tpl.write_text(_BITNET_CHAT_TEMPLATE, encoding="utf-8")
+    return tpl
+
+
+def _bin_env(binary: str | None) -> dict[str, str] | None:
+    if not binary:
+        return None
+    parent = str(Path(binary).resolve().parent)
+    env = os.environ.copy()
+    existing = env.get("LD_LIBRARY_PATH", "")
+    parts = [p for p in existing.split(":") if p]
+    if parent not in parts:
+        parts.insert(0, parent)
+        env["LD_LIBRARY_PATH"] = ":".join(parts)
+    return env
 
 
 def _has(help_text: str, flag: str) -> bool:
