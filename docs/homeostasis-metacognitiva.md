@@ -42,15 +42,36 @@ Todos los regímenes recorren la misma jornada de **10 episodios de vigilia** so
 2. **Con los 5 frenos**, el núcleo permanece **bit-a-bit intacto**, las compuertas neuromoduladoras filtran los 7/7 episodios de rumiación/delirio y autorizan los 3/3 con evidencia verificable, el cuello de botella trunca 5 regresiones infinitas, y el ciclo de sueño consolida los 3 episodios coherentes en capas lentas (`[22, 23]`) mientras poda el **80.0%** del ruido en la corteza rápida (`0.597 → 0.176`).
 3. **Defensa en profundidad en ablaciones**: al desactivar simultáneamente sueño y compuertas químicas (`C`), la corteza rápida acumula **3.8× más carga residual** (`0.666` vs `0.176`) y nada se consolida en memoria a largo plazo (`0.000`), aunque la protección del núcleo (M1) y el cuello de botella (M4) siguen impidiendo el colapso total mientras sigan activos. El colapso pleno aparece cuando varios frenos ceden a la vez (`A`).
 
+## Modo continuo infinito (conversación con LLM maestro + sueño + persistencia)
+
+Además del experimento de 4 regímenes, [`continuous.py`](../enjambre/homeostasis/continuous.py) ejecuta indefinidamente (`--max-days 0`) a la red homeostática (**`HuggingFaceTB/SmolLM2-135M-Instruct`**) conversando con un segundo LLM de pesos abiertos (**`Qwen/Qwen2.5-0.5B-Instruct`**) que actúa como maestro:
+
+- **Vigilia**: durante `--turns-per-day` turnos, el LLM maestro propone preguntas factuales de un currículo cíclico, evalúa las respuestas de la red estudiante y entrega una lección verificada (`FACT`). Los 5 mecanismos regulan la plasticidad en capas rápidas y una sonda autorreferencial periódica audita que el núcleo siga bloqueado.
+- **Fase de sueño**: al cerrar cada día, se consolidan los episodios coherentes en capas lentas (`slow`), se podan las capas rápidas (`fast`) y se agregan las lecciones validadas a la memoria a largo plazo.
+- **Persistencia atómica**: tras cada turno y cada sueño se actualizan en `--state-dir` (por defecto `data/homeostasis-live/`):
+  - `weights_state.pt`: deltas aprendidos de capas `slow` y `fast` + hash SHA-256 del núcleo rígido.
+  - `brain_state.json`: estado completo, contadores, slots de memoria de trabajo y lecciones consolidadas (auto-reanuda al reiniciar).
+  - `conversations.jsonl` y `sleep_log.jsonl`: bitácora completa turno a turno y ciclo a ciclo.
+  - `knowledge_journal.md`: diario legible en Markdown con los signos vitales y todo lo aprendido.
+
 ## Cómo reproducir
 
 ```bash
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 pip install transformers safetensors numpy pytest
 
-# Pruebas unitarias e integración de los 5 mecanismos
+# Pruebas unitarias e integración (mecanismos, persistencia y bucle continuo)
 pytest enjambre/tests/test_homeostasis.py -v
 
-# Experimento completo sobre SmolLM2-135M-Instruct (o cualquier modelo causal abierto con --model)
+# Experimento comparativo de 4 regímenes
 python3 -m enjambre.homeostasis --model HuggingFaceTB/SmolLM2-135M-Instruct
+
+# Bucle infinito con LLM maestro (Qwen2.5-0.5B-Instruct), fase de sueño y guardado continuo
+HF_HOME=data/hf-home python3 -m enjambre.homeostasis \
+  --continuous \
+  --model HuggingFaceTB/SmolLM2-135M-Instruct \
+  --teacher-model Qwen/Qwen2.5-0.5B-Instruct \
+  --state-dir data/homeostasis-live \
+  --turns-per-day 5 \
+  --max-days 0
 ```

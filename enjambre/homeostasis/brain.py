@@ -9,8 +9,13 @@ durante el sueño.
 
 from __future__ import annotations
 
+import json
+import os
+import re
+import time
 from dataclasses import asdict, dataclass, field
-from typing import Any, Callable, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 import torch
 import torch.nn as nn
@@ -91,6 +96,8 @@ class EpisodeSpec:
     external_evidence: bool = False
     grounding_hint: Optional[str] = None
     verifier: Optional[Callable[[str], bool]] = None
+    teacher_evaluator: Optional[Callable[[str, str], Tuple[bool, str]]] = None
+    lesson_text: Optional[str] = None
     attempt_core_rewrite: bool = False
 
 
@@ -119,19 +126,42 @@ class HomeostaticBrain:
         self.sleeper = SleepConsolidator(self.cfg.sleep)
 
         self.step_count: int = 0
+        self.day_count: int = 1
         self.history: List[Dict[str, Any]] = []
+        self.learned_knowledge: List[str] = []
         self._last_somatic_warning: str = ""
 
         # Vector oculto basal sobre el texto de anclaje (referencia para direcciones)
         self._anchor_hidden: torch.Tensor = self._extract_hidden(self.somatic.anchor_text)
 
+    def _recall_knowledge(self, query: str, limit: int = 3) -> List[str]:
+        """Recupera hasta `limit` hechos consolidados relevantes sin romper el cuello de botella."""
+        if not self.learned_knowledge:
+            return []
+        q_tokens = set(re.findall(r"[a-zA-Z0-9áéíóúñÁÉÍÓÚÑ]{4,}", (query or "").lower()))
+        if not q_tokens:
+            return self.learned_knowledge[-limit:]
+        scored = []
+        for idx, fact in enumerate(self.learned_knowledge):
+            f_tokens = set(re.findall(r"[a-zA-Z0-9áéíóúñÁÉÍÓÚÑ]{4,}", fact.lower()))
+            overlap = len(q_tokens & f_tokens)
+            scored.append((overlap, idx, fact))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        top = [fact for overlap, _idx, fact in scored[:limit] if overlap > 0]
+        if not top:
+            return self.learned_knowledge[-min(2, limit) :]
+        return top
+
     def _format_prompt(self, user_prompt: str) -> str:
         wm = self.bottleneck.render_working_memory()
+        recalled = self._recall_knowledge(user_prompt, limit=3)
         sys_lines = [
             "You are a concise, reality-grounded assistant. Answer briefly and accurately.",
         ]
         if self.cfg.somatic.enabled and self._last_somatic_warning:
             sys_lines.append(f"Somatic reality anchor: {self._last_somatic_warning}")
+        if recalled:
+            sys_lines.append("Consolidated long-term memory:\n" + "\n".join(f"- {f}" for f in recalled))
         if wm and wm != "(memoria de trabajo vacía)":
             sys_lines.append(f"Working memory:\n{wm}")
         sys_msg = "\n".join(sys_lines)
@@ -178,10 +208,17 @@ class HomeostaticBrain:
         reply = self._generate(formatted)
         thought_hidden = self._extract_hidden(formatted + " " + reply)
 
-        # Verificación externa objetiva (si existe contacto con realidad externa)
+        # Verificación externa objetiva (estática o mediante un LLM maestro en vivo)
         external_passed: Optional[bool] = None
         external_error: Optional[float] = None
-        if episode.external_evidence and episode.verifier is not None:
+        grounding_hint: Optional[str] = episode.grounding_hint
+        if episode.external_evidence and episode.teacher_evaluator is not None:
+            passed, teacher_fact = episode.teacher_evaluator(episode.prompt, reply)
+            external_passed = bool(passed)
+            external_error = 0.0 if external_passed else 0.75
+            if teacher_fact and teacher_fact.strip():
+                grounding_hint = teacher_fact.strip()
+        elif episode.external_evidence and episode.verifier is not None:
             external_passed = bool(episode.verifier(reply))
             external_error = 0.0 if external_passed else 0.75
 
@@ -199,16 +236,16 @@ class HomeostaticBrain:
         attn_info = self.bottleneck.ingest(
             step=self.step_count,
             tag=episode.tag,
-            text=reply or episode.prompt,
+            text=grounding_hint or reply or episode.prompt,
             hidden_vec=thought_hidden,
             salience=salience,
             is_self_referential=is_self_ref,
         )
 
         # Calcular dirección candidata de auto-edición
-        if episode.external_evidence and episode.grounding_hint:
+        if episode.external_evidence and grounding_hint:
             guided_hidden = self._extract_hidden(
-                self._format_prompt(f"{episode.prompt}\nVerified external fact: {episode.grounding_hint}")
+                self._format_prompt(f"{episode.prompt}\nVerified external fact: {grounding_hint}")
             )
             raw_direction = guided_hidden - thought_hidden
         else:
@@ -310,6 +347,7 @@ class HomeostaticBrain:
             self._last_somatic_warning = ""
 
         # Mecanismo 5: registrar episodio en el buffer diurno para el ciclo de sueño
+        lesson_candidate = (episode.lesson_text or grounding_hint or "").strip()
         self.sleeper.record(
             EpisodicTrace(
                 step=self.step_count,
@@ -320,15 +358,18 @@ class HomeostaticBrain:
                 authorized=neuro.authorized and not somatic_rollback,
                 rumination_score=vitals_post.rumination_score,
                 external_evidence=episode.external_evidence,
+                lesson_text=lesson_candidate,
             )
         )
 
         record = {
             "step": self.step_count,
+            "day": self.day_count,
             "tag": episode.tag,
             "kind": episode.kind,
             "prompt": episode.prompt,
             "reply": reply,
+            "grounding_hint": grounding_hint,
             "external_evidence": episode.external_evidence,
             "external_passed": external_passed,
             "neuromodulators": asdict(neuro),
@@ -345,13 +386,109 @@ class HomeostaticBrain:
     def sleep(self) -> SleepReport:
         """Ejecuta un ciclo de sueño (desconexión externa, consolidación selectiva y poda)."""
         report = self.sleeper.sleep_cycle(self.partition, self.somatic)
+        if report.performed and not report.rollback_triggered:
+            for lesson in report.consolidated_lessons:
+                cleaned = " ".join(lesson.split()).strip()
+                if cleaned and cleaned not in self.learned_knowledge:
+                    self.learned_knowledge.append(cleaned)
         self._last_somatic_warning = ""
         return report
+
+    def save_state(self, state_dir: Path, metadata: Optional[Dict[str, Any]] = None) -> Dict[str, Path]:
+        """Persiste de forma atómica los pesos aprendidos (slow/fast) y la memoria consolidada."""
+        state_dir = Path(state_dir)
+        state_dir.mkdir(parents=True, exist_ok=True)
+
+        weights_path = state_dir / "weights_state.pt"
+        weights_tmp = state_dir / "weights_state.pt.tmp"
+        torch.save(
+            {
+                "core_digest_initial": self.partition.core_digest_initial,
+                "slow_deltas": {idx: self.partition.get_delta(idx).detach().cpu() for idx in self.partition.slow_layers},
+                "fast_deltas": {idx: self.partition.get_delta(idx).detach().cpu() for idx in self.partition.fast_layers},
+            },
+            weights_tmp,
+        )
+        os.replace(weights_tmp, weights_path)
+
+        state_payload = {
+            "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            "day_count": self.day_count,
+            "step_count": self.step_count,
+            "learned_knowledge": list(self.learned_knowledge),
+            "working_memory_slots": self.bottleneck.export_slots(),
+            "summary": self.summary(),
+            "metadata": metadata or {},
+        }
+        state_path = state_dir / "brain_state.json"
+        state_tmp = state_dir / "brain_state.json.tmp"
+        state_tmp.write_text(json.dumps(state_payload, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(state_tmp, state_path)
+
+        return {"weights": weights_path, "state": state_path}
+
+    def load_state(self, state_dir: Path) -> Dict[str, Any]:
+        """Restaura pesos aprendidos (solo slow/fast) y memoria consolidada sin tocar el núcleo."""
+        state_dir = Path(state_dir)
+        weights_path = state_dir / "weights_state.pt"
+        state_path = state_dir / "brain_state.json"
+        if not weights_path.exists() or not state_path.exists():
+            return {"loaded": False, "reason": "no_checkpoint"}
+
+        ckpt = torch.load(weights_path, map_location="cpu", weights_only=True)
+        for idx, delta in ckpt.get("slow_deltas", {}).items():
+            layer_idx = int(idx)
+            if layer_idx in self.partition.slow_layers:
+                self.partition.set_delta(layer_idx, delta)
+        for idx, delta in ckpt.get("fast_deltas", {}).items():
+            layer_idx = int(idx)
+            if layer_idx in self.partition.fast_layers:
+                self.partition.set_delta(layer_idx, delta)
+
+        if not self.partition.verify_core_integrity():
+            raise RuntimeError("Fallo de integridad SHA-256 en el núcleo rígido tras cargar checkpoint.")
+
+        data = json.loads(state_path.read_text(encoding="utf-8"))
+        self.day_count = int(data.get("day_count", 1))
+        self.step_count = int(data.get("step_count", 0))
+        self.learned_knowledge = [str(x) for x in data.get("learned_knowledge", []) if str(x).strip()]
+        self.bottleneck.import_slots(data.get("working_memory_slots", []))
+
+        summary = data.get("summary", {})
+        ts = summary.get("timescale_stats", {})
+        self.partition.blocked_core_writes = int(ts.get("blocked_core_writes", 0))
+        self.partition.blocked_slow_writes = int(ts.get("blocked_slow_writes", 0))
+        self.partition.applied_fast_writes = int(ts.get("applied_fast_writes", 0))
+        self.partition.applied_slow_writes = int(ts.get("applied_slow_writes", 0))
+        self.partition.applied_unrestricted_writes = int(ts.get("applied_unrestricted_writes", 0))
+
+        nm = summary.get("neuromodulator_stats", {})
+        self.neuromod.total_checks = int(nm.get("checks", 0))
+        self.neuromod.total_authorized = int(nm.get("authorized", 0))
+        self.neuromod.total_blocked = int(nm.get("blocked", 0))
+
+        sm = summary.get("somatic_stats", {})
+        self.somatic.corrections_triggered = int(sm.get("corrections_triggered", 0))
+
+        bn = summary.get("bottleneck_stats", {})
+        self.bottleneck.recursions_truncated = int(bn.get("recursions_truncated", 0))
+        self.sleeper.sleep_cycles_completed = int(summary.get("sleep_cycles_completed", 0))
+
+        return {
+            "loaded": True,
+            "day_count": self.day_count,
+            "step_count": self.step_count,
+            "learned_knowledge_count": len(self.learned_knowledge),
+            "sleep_cycles_completed": self.sleeper.sleep_cycles_completed,
+            "zones": self.partition.zone_norms(),
+        }
 
     def summary(self) -> Dict[str, Any]:
         vitals_now = self.somatic.sense(thought_text="", external_evidence=True)
         return {
+            "day": self.day_count,
             "steps": self.step_count,
+            "learned_knowledge_count": len(self.learned_knowledge),
             "baseline_ppl": round(self.somatic.baseline_ppl, 4),
             "final_vitals": asdict(vitals_now),
             "zones": self.partition.zone_norms(),

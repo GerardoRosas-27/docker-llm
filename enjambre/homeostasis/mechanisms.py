@@ -705,6 +705,30 @@ class AttentionalBottleneck:
             return "(memoria de trabajo vacía)"
         return "\n".join(f"- [{s.tag}] {s.summary}" for s in self.slots)
 
+    def export_slots(self) -> List[Dict[str, Any]]:
+        return [
+            {
+                "step": s.step,
+                "tag": s.tag,
+                "summary": s.summary,
+                "salience": s.salience,
+                "compressed_state": list(s.compressed_state),
+            }
+            for s in self.slots
+        ]
+
+    def import_slots(self, raw_slots: Sequence[Dict[str, Any]]) -> None:
+        self.slots = [
+            ConsciousSlot(
+                step=int(item.get("step", 0)),
+                tag=str(item.get("tag", "")),
+                summary=str(item.get("summary", ""))[: self.cfg.max_summary_chars],
+                salience=float(item.get("salience", 0.5)),
+                compressed_state=[float(x) for x in item.get("compressed_state", [])[:6]],
+            )
+            for item in list(raw_slots)[-self.cfg.max_slots :]
+        ]
+
 
 # ===========================================================================
 # 5. PODA Y CONSOLIDACIÓN DURANTE EL SUEÑO (Homeostasis sináptica)
@@ -730,6 +754,7 @@ class EpisodicTrace:
     authorized: bool
     rumination_score: float
     external_evidence: bool
+    lesson_text: str = ""
 
 
 @dataclass
@@ -745,6 +770,7 @@ class SleepReport:
     pruned_fraction: float
     vitals_before: Dict[str, Any]
     vitals_after: Dict[str, Any]
+    consolidated_lessons: List[str] = field(default_factory=list)
 
 
 class SleepConsolidator:
@@ -779,6 +805,7 @@ class SleepConsolidator:
                 pruned_fraction=0.0,
                 vitals_before=vitals_before.__dict__,
                 vitals_after=vitals_before.__dict__,
+                consolidated_lessons=[],
             )
 
         # 1. Filtrado episódico: separar señal coherente de ruido/rumiación
@@ -837,6 +864,13 @@ class SleepConsolidator:
             else:
                 pruned_elems += d.numel()
 
+        consolidated_lessons: List[str] = []
+        if not rollback:
+            for ep in coherent:
+                lesson = " ".join((ep.lesson_text or "").split()).strip()
+                if lesson and lesson not in consolidated_lessons:
+                    consolidated_lessons.append(lesson)
+
         self.buffer.clear()
         self.sleep_cycles_completed += 1
         fast_after = partition.zone_norms()["fast_delta_norm"]
@@ -845,8 +879,8 @@ class SleepConsolidator:
         return SleepReport(
             performed=True,
             episodes_reviewed=len(coherent) + discarded,
-            episodes_consolidated=len(coherent),
-            episodes_discarded=discarded,
+            episodes_consolidated=len(coherent) if not rollback else 0,
+            episodes_discarded=discarded if not rollback else len(coherent) + discarded,
             slow_consolidated_layers=consolidated_layers,
             rollback_triggered=rollback,
             fast_norm_before=fast_before,
@@ -854,4 +888,5 @@ class SleepConsolidator:
             pruned_fraction=round(pruned_elems / max(1, total_elems), 4),
             vitals_before=vitals_before.__dict__,
             vitals_after=vitals_after.__dict__,
+            consolidated_lessons=consolidated_lessons,
         )
