@@ -7,16 +7,32 @@ from pathlib import Path
 
 from .continuous import ContinuousConfig, ContinuousLearner, DEFAULT_TEACHER_MODEL
 from .experiment import DEFAULT_OPEN_MODEL, run_full_experiment
+from .llm_arbiter import run_arbiter_experiments
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(
-        description="Homeostasis metacognitiva de 5 mecanismos sobre modelos de pesos abiertos."
+        description="Homeostasis metacognitiva de 5 mecanismos y árbitro de ancho de banda sobre LLMs abiertos."
     )
     parser.add_argument(
         "--continuous",
         action="store_true",
         help="Ejecuta el bucle continuo/infinito de conversación con un LLM maestro, fase de sueño y guardado en disco.",
+    )
+    parser.add_argument(
+        "--arbiter",
+        action="store_true",
+        help="Ejecuta la batería de 4 escenarios del árbitro metacognitivo (incluye bucle cerrado en LLM real).",
+    )
+    parser.add_argument(
+        "--arbiter-out",
+        default="enjambre/artifacts/homeostasis/arbiter_results.json",
+        help="Ruta del archivo JSON de salida en modo --arbiter.",
+    )
+    parser.add_argument(
+        "--no-real-llm",
+        action="store_true",
+        help="En modo --arbiter, omite el escenario 4 con LLM real y ejecuta solo los 3 escenarios dinámicos.",
     )
     parser.add_argument(
         "--model",
@@ -62,6 +78,14 @@ def main() -> None:
         help="Ruta del archivo JSON de salida en modo experimento de 4 regímenes.",
     )
     args = parser.parse_args()
+
+    if args.arbiter:
+        run_arbiter_experiments(
+            model_id=args.model,
+            output_path=Path(args.arbiter_out),
+            include_real_llm=not args.no_real_llm,
+        )
+        return
 
     if args.continuous:
         cfg = ContinuousConfig(
