@@ -18,6 +18,13 @@ from .continuous import (
 )
 from .experiment import DEFAULT_OPEN_MODEL, build_stress_protocol, run_full_experiment, run_regime
 from .llm_arbiter import FocusNode, LLMArbiterLoop, run_arbiter_experiments
+from .long_run import (
+    LongHorizonMetacognitiveRunner,
+    LongRunConfig,
+    OracleChallenge,
+    analyze_metacognition,
+    measure_type2_confidence,
+)
 from .mechanisms import (
     AttentionalBottleneck,
     BottleneckConfig,
@@ -53,10 +60,13 @@ __all__ = [
     "GuardConfig",
     "HomeostaticBrain",
     "LLMArbiterLoop",
+    "LongHorizonMetacognitiveRunner",
+    "LongRunConfig",
     "MetacognitiveArbiter",
     "NeuromodulatorConfig",
     "NeuromodulatorGate",
     "NeuromodulatorSignal",
+    "OracleChallenge",
     "SleepConfig",
     "SleepConsolidator",
     "SleepReport",
@@ -67,7 +77,9 @@ __all__ = [
     "ThermalTrace",
     "TimescaleConfig",
     "TimescalePartition",
+    "analyze_metacognition",
     "build_stress_protocol",
+    "measure_type2_confidence",
     "run_arbiter_experiments",
     "run_full_experiment",
     "run_regime",

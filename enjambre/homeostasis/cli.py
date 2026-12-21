@@ -8,6 +8,7 @@ from pathlib import Path
 from .continuous import ContinuousConfig, ContinuousLearner, DEFAULT_TEACHER_MODEL
 from .experiment import DEFAULT_OPEN_MODEL, run_full_experiment
 from .llm_arbiter import run_arbiter_experiments
+from .long_run import LongHorizonMetacognitiveRunner, LongRunConfig, analyze_metacognition
 
 
 def main() -> None:
@@ -18,6 +19,22 @@ def main() -> None:
         "--continuous",
         action="store_true",
         help="Ejecuta el bucle continuo/infinito de conversación con un LLM maestro, fase de sueño y guardado en disco.",
+    )
+    parser.add_argument(
+        "--long-run",
+        action="store_true",
+        help="Ejecuta la red integrada (Homeostasis + Árbitro + Oráculo + Maestro) durante --duration-hours y analiza metacognición.",
+    )
+    parser.add_argument(
+        "--duration-hours",
+        type=float,
+        default=8.0,
+        help="Duración activa objetivo en horas para --long-run (defecto: 8.0).",
+    )
+    parser.add_argument(
+        "--analyze-run",
+        default="",
+        help="Analiza un directorio de corrida (--long-run) existente y genera el reporte de metacognición.",
     )
     parser.add_argument(
         "--arbiter",
@@ -42,7 +59,7 @@ def main() -> None:
     parser.add_argument(
         "--teacher-model",
         default=DEFAULT_TEACHER_MODEL,
-        help=f"Modelo LLM maestro para conversar y aprender en modo --continuous (defecto: {DEFAULT_TEACHER_MODEL}).",
+        help=f"Modelo LLM maestro para conversar y aprender en modo --continuous/--long-run (defecto: {DEFAULT_TEACHER_MODEL}).",
     )
     parser.add_argument(
         "--state-dir",
@@ -65,7 +82,7 @@ def main() -> None:
         "--max-days",
         type=int,
         default=0,
-        help="Número máximo de días a ejecutar (0 = infinito, defecto: 0).",
+        help="Número máximo de días a ejecutar en --continuous (0 = infinito, defecto: 0).",
     )
     parser.add_argument(
         "--no-self-check",
@@ -78,6 +95,31 @@ def main() -> None:
         help="Ruta del archivo JSON de salida en modo experimento de 4 regímenes.",
     )
     args = parser.parse_args()
+
+    if args.analyze_run:
+        report = analyze_metacognition(Path(args.analyze_run))
+        print(
+            f"[analyze] nivel={report['scores']['overall_level']} | "
+            f"arch={report['scores']['architectural_metacognition']} | "
+            f"epist={report['scores']['neural_epistemic_metacognition']}"
+        )
+        print(report["verdict"])
+        return
+
+    if args.long_run:
+        state_dir = Path("data/homeostasis-8h") if args.state_dir == "data/homeostasis-live" else Path(args.state_dir)
+        cfg = LongRunConfig(
+            student_model_id=args.model,
+            teacher_model_id=args.teacher_model,
+            state_dir=state_dir,
+            duration_hours=max(0.001, args.duration_hours),
+            ticks_per_day=max(3, args.turns_per_day),
+            pause_seconds=max(0.0, args.pause_seconds),
+            use_teacher_llm=True,
+        )
+        runner = LongHorizonMetacognitiveRunner.from_pretrained(cfg)
+        runner.run()
+        return
 
     if args.arbiter:
         run_arbiter_experiments(
